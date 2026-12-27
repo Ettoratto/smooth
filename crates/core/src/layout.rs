@@ -1,5 +1,6 @@
-//! Where the islands go: side by side, the whole row in the middle of the screen.
+//! Placing the islands and making room for panels.
 
+use crate::config::{Alignment, Bar, Island};
 use crate::{rect, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,16 +28,66 @@ pub fn row<K: Copy>(items: &[Item<K>], width: f32, gap: f32) -> Vec<Placed<K>> {
     out
 }
 
+/// Place the measured islands without changing their saved order. A custom centre is a request:
+/// the edges of the screen and the space needed by neighbours take precedence.
+pub fn island_row(items: &mut [Item<Island>], bar: &Bar, width: f32, gap: f32, margin: f32) -> Vec<Placed<Island>> {
+    let custom = bar.alignment == Alignment::Custom;
+    if custom {
+        items.sort_by_key(|i| bar.position(i.kind));
+    }
+    let mut placed = row(items, width, gap);
+    if bar.alignment == Alignment::Bar || placed.is_empty() {
+        return placed;
+    }
+
+    // Give the island closest to the middle first choice, preferring Apps in a tie.
+    let target = |i| if custom { bar.position(i) } else { 50 };
+    let anchor = items.iter().enumerate().min_by_key(|(_, i)| (target(i.kind).abs_diff(50), i.kind != Island::Apps)).unwrap().0;
+    let first = placed[0].x;
+    let end = placed.last().unwrap();
+    let spare = width - 2.0 * margin - (end.x + end.w - first);
+    if spare <= 0.0 {
+        return placed;
+    }
+    // A packed row can slide by 'spare'. Its islands can move independently if the amount
+    // of slide never decreases from one island to the next. Work outwards from the anchor.
+    let offset = |p: &Placed<Island>| {
+        let centre = width * target(p.kind) as f32 / 100.0;
+        ((centre - p.w / 2.0).round() - (margin + p.x - first)).clamp(0.0, spare)
+    };
+    let shift = offset(&placed[anchor]);
+    let mut left = shift;
+    for p in placed[..anchor].iter_mut().rev() {
+        if custom {
+            left = left.min(offset(p));
+        }
+        p.x += margin - first + left;
+    }
+    let mut right = shift;
+    for p in &mut placed[anchor..] {
+        if custom {
+            right = right.max(offset(p));
+        }
+        p.x += margin - first + right;
+    }
+    placed
+}
+
 /// One island of a row takes a different width and the others make room for it. `hold` says which
 /// point of it stays where it was: 0 is the left edge, 1 the right one. Who no longer fits is left out.
 pub fn grow<K: Copy + PartialEq>(row: &[Placed<K>], who: K, w: f32, hold: f32, width: f32, gap: f32, margin: f32) -> Vec<Placed<K>> {
     let Some(at) = row.iter().position(|p| p.kind == who) else { return row.to_vec() };
     let (old, last) = (row[at], (width - margin - w).max(margin));
     let new = Placed { x: (old.x + (old.w - w) * hold).round().clamp(margin, last), w, ..old };
+    // An opening panel keeps a packed row together, but must not pull distant islands towards it.
+    let spaced = row.windows(2).any(|p| p[0].x + p[0].w + gap + 0.5 < p[1].x);
     let mut out = vec![new];
     let mut x = new.x;
     for p in row[..at].iter().rev() {
         x -= gap + p.w;
+        if spaced {
+            x = x.min(p.x);
+        }
         if x < margin {
             break;
         }
@@ -44,6 +95,9 @@ pub fn grow<K: Copy + PartialEq>(row: &[Placed<K>], who: K, w: f32, hold: f32, w
     }
     let mut x = new.x + new.w + gap;
     for p in &row[at + 1..] {
+        if spaced {
+            x = x.max(p.x);
+        }
         if x + p.w > width - margin {
             break;
         }
@@ -138,6 +192,63 @@ mod tests {
             assert!((p[0].x - (1920.0 - last.x - last.w)).abs() <= 1.0, "{p:?}");
         }
     }
+    #[test]
+    fn centring_apps_balances_unequal_sides_without_changing_the_default() {
+        use Island::*;
+        let mut items = [Item { kind: Pill, w: 248.0 }, Item { kind: Apps, w: 494.0 }, Item { kind: Status, w: 416.0 }];
+        let mut bar = Bar::default();
+        let normal = row(&items, 2048.0, 8.0);
+        assert_eq!(island_row(&mut items, &bar, 2048.0, 8.0, 8.0), normal);
+        bar.alignment = Alignment::Apps;
+        let p = island_row(&mut items, &bar, 2048.0, 8.0, 8.0);
+        assert_eq!(p[1].x + p[1].w / 2.0, 1024.0);
+        assert_eq!(p[0].x + p[0].w + 8.0, p[1].x);
+        assert_eq!(p[1].x + p[1].w + 8.0, p[2].x);
+        // Keep the entire row on a screen too narrow for equal amounts of room on both sides.
+        let p = island_row(&mut items, &bar, 1220.0, 8.0, 8.0);
+        assert!(p[0].x >= 8.0);
+        assert_eq!(p[2].x + p[2].w, 1212.0);
+    }
+
+    #[test]
+    fn custom_centres_scale_to_each_screen_and_cross_without_changing_the_saved_order() {
+        use Island::*;
+        let bar = Bar { order: vec![Pill, Apps, Status], alignment: Alignment::Custom, positions: [(Status, 0), (Pill, 100), (Apps, 35)].into(), ..Bar::default() };
+        for width in [1280.0, 1536.0, 1920.0, 2560.0] {
+            let mut items = [Item { kind: Pill, w: 160.0 }, Item { kind: Apps, w: 270.0 }, Item { kind: Status, w: 190.0 }];
+            let p = island_row(&mut items, &bar, width, 8.0, 8.0);
+            assert_eq!(p.iter().map(|p| p.kind).collect::<Vec<_>>(), [Status, Apps, Pill]);
+            assert_eq!(p[0].x, 8.0);
+            assert!((p[1].x + p[1].w / 2.0 - width * 0.35).abs() <= 0.5);
+            assert_eq!(p[2].x + p[2].w, width - 8.0);
+            let opened = grow(&p, Apps, 340.0, 0.5, width, 8.0, 8.0);
+            assert_eq!((opened[0], opened[2]), (p[0], p[2]));
+        }
+        assert_eq!(bar.order, [Pill, Apps, Status]);
+    }
+
+    #[test]
+    fn crowded_positions_keep_their_gaps_and_stable_ties() {
+        use Island::*;
+        let mut bar = Bar { alignment: Alignment::Custom, ..Bar::default() };
+        for a in [0, 25, 50, 75, 100] {
+            for b in [0, 25, 50, 75, 100] {
+                for c in [0, 25, 50, 75, 100] {
+                    bar.positions = [(Pill, a), (Apps, b), (Status, c)].into();
+                    for width in [632.0, 672.5, 1920.0] {
+                        let mut items = [Item { kind: Pill, w: 130.0 }, Item { kind: Apps, w: 250.0 }, Item { kind: Status, w: 220.0 }];
+                        let p = island_row(&mut items, &bar, width, 8.0, 8.0);
+                        assert!(p[0].x >= 8.0 && p[2].x + p[2].w <= width - 8.0, "{p:?}");
+                        assert!(p.windows(2).all(|pair| pair[0].x + pair[0].w + 8.0 <= pair[1].x), "{p:?}");
+                        if a == b && b == c {
+                            assert_eq!((p[0].kind, p[1].kind, p[2].kind), (Pill, Apps, Status));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn neighbours_step_back_from_the_one_that_grows() {
         let r = row(&[it('s', 200.0), it('p', 200.0), it('a', 300.0)], 1200.0, 8.0);

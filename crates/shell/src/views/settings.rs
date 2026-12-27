@@ -5,7 +5,7 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::*;
 use smooth_core::date::minutes;
-use smooth_core::i18n::{plural, tr};
+use smooth_core::i18n::{percent, plural, tr};
 use smooth_core::release::Version;
 use smooth_core::usage::seats;
 use smooth_core::{rect, Rect};
@@ -240,6 +240,23 @@ fn rows(l: &mut List, p: Page) {
         Page::Bar => {
             l.section(tr("Position"));
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            l.pick(tr("Alignment"), "", picks!(cfg.bar.alignment, bar.alignment; tr("Whole bar") => Alignment::Bar, tr("Apps") => Alignment::Apps, tr("Custom") => Alignment::Custom));
+            if cfg.bar.alignment == Alignment::Custom {
+                l.note(tr("50% is the centre of each screen. Islands move aside to make room for each other."));
+                for &i in &cfg.bar.order {
+                    if i == Island::Tray && cfg.bar.tray_pins.is_empty() {
+                        continue;
+                    }
+                    let name = island_name(i);
+                    if let Some(q) = l.row(name, "", 250.0) {
+                        let pos = cfg.bar.position(i);
+                        let slider = rect(q.right() - 230.0, q.cy() - 14.0, 172.0, 28.0);
+                        l.ui.slider(slider, pos as f32 / 100.0, None, name, Slide::IslandPosition(i));
+                        l.ui.right(&percent(pos), rect(q.right() - 52.0, q.y, 52.0, q.h), 12.5, 400, l.ui.c.text);
+                    }
+                }
+                l.button(tr("Island positions"), "", tr("Reset"), Act::Set(Rc::new(|c| c.bar.positions.clear())));
+            }
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             if cfg.bar.all_screens {
                 l.pick(

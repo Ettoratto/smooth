@@ -3,8 +3,8 @@ use crate::state::State;
 use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
-use smooth_core::config::{Edge, Island};
-use smooth_core::layout::{fit_apps, grow, row, Item, Placed};
+use smooth_core::config::{Alignment, Edge, Island};
+use smooth_core::layout::{fit_apps, grow, island_row, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
@@ -23,9 +23,10 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
     // The apps take what the others leave.
     let n = st.tasks_on(ctx.monitor).len();
+    let least = 10.0 + bar::SLOT;
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
-        let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
+        let room = ctx.w - MARGIN * 2.0 - others;
         ctx.apps = fit_apps(n, bar::SLOT, least, room);
         if ctx.apps >= n.min(4) && room >= least {
             break;
@@ -35,23 +36,33 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         let Some(out) = items.iter().filter(|i| !i.kind.fixed()).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
+    if st.cfg.bar.alignment == Alignment::Apps {
+        // Use the overflow button before shifting Apps away from the centre. Keep at least
+        // the same four apps as on a crowded bar, even if exact centring is impossible.
+        if let Some(at) = items.iter().position(|i| i.kind == Island::Apps) {
+            let side = |v: &[Item<Island>]| v.iter().map(|i| i.w + GAP).sum::<f32>();
+            let room = ctx.w - 2.0 * (MARGIN + side(&items[..at]).max(side(&items[at + 1..])));
+            ctx.apps = ctx.apps.min(fit_apps(n, bar::SLOT, least, room).max(n.min(4)));
+        }
+    }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
     // At the end of the row, the button for the desktop goes to the corner, where Windows has its own. The rest stays in the middle.
-    let corner = items.pop_if(|i| i.kind == Island::ShowDesktop).map(|i| Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w });
-    let mut placed = row(&items, ctx.w, GAP);
+    let corner = items.pop_if(|i| i.kind == Island::ShowDesktop && st.cfg.bar.alignment != Alignment::Custom).map(|i| Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w });
+    let mut placed = island_row(&mut items, &st.cfg.bar, ctx.w, GAP, MARGIN);
     let corner = corner.filter(|c| {
         let room = placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x);
         if !room {
             items.push(Item { kind: c.kind, w: c.w });
-            placed = row(&items, ctx.w, GAP);
+            placed = island_row(&mut items, &st.cfg.bar, ctx.w, GAP, MARGIN);
         }
         room
     });
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
-        let at = order.iter().position(|o| *o == i).unwrap_or(mid);
+        let mid = placed.iter().position(|p| p.kind == Island::Pill).unwrap_or(0);
+        let at = placed.iter().position(|p| p.kind == i).unwrap_or(mid);
         let hold = match at.cmp(&mid) {
             Ordering::Less => 1.0,
             Ordering::Equal => 0.5,
@@ -222,6 +233,40 @@ mod tests {
         let w = before.last().unwrap().1.right() - before[0].1.x + 2.0 * MARGIN + GAP + bar::H;
         let v = islands(&st, &sh, &mut screen(w, 864.0).0, None);
         assert_eq!(v[v.len() - 2].1.right() + GAP, v[v.len() - 1].1.x);
+    }
+    #[test]
+    fn alignment_respects_both_edges_and_a_custom_desktop_button() {
+        use Island::*;
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        st.cfg.bar.order = vec![Pill, Apps, Status, ShowDesktop];
+        for edge in [Edge::Top, Edge::Bottom] {
+            st.cfg.bar.edge = edge;
+            st.cfg.bar.alignment = Alignment::Apps;
+            let centred = islands(&st, &sh, &mut ctx, None);
+            assert!((centred[1].1.cx() - ctx.w / 2.0).abs() <= 0.5);
+            assert_eq!(centred[3].1.right(), ctx.w - MARGIN);
+            st.cfg.bar.alignment = Alignment::Custom;
+            st.cfg.bar.positions = [(ShowDesktop, 0), (Status, 20), (Pill, 50), (Apps, 100)].into();
+            let custom = islands(&st, &sh, &mut ctx, None);
+            assert_eq!(custom[0].0, ShowDesktop);
+            assert_eq!(custom[0].1.x, MARGIN);
+            assert_eq!(custom[3].1.right(), ctx.w - MARGIN);
+            assert_eq!(custom[3].1.y, centred[1].1.y);
+            assert!((custom[2].1.cx() - ctx.w / 2.0).abs() <= 0.5);
+        }
+    }
+    #[test]
+    fn overflow_keeps_apps_centred_when_one_side_is_wider() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        st.cfg.bar.order = vec![Island::Pill, Island::Apps, Island::Status, Island::Cpu];
+        st.cfg.bar.alignment = Alignment::Apps;
+        st.tasks = vec![Default::default(); 64];
+        let placed = islands(&st, &sh, &mut ctx, None);
+        assert!((4..64).contains(&ctx.apps));
+        assert!((placed[1].1.cx() - ctx.w / 2.0).abs() <= 0.5);
+        assert!(placed.windows(2).all(|p| p[0].1.right() + GAP <= p[1].1.x));
     }
     #[test]
     fn a_full_bar_gives_up_widgets_before_apps() {

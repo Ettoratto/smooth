@@ -16,6 +16,7 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(Alignment { Bar, Apps, Custom });
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
@@ -184,6 +185,10 @@ pub struct Look {
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
+    pub alignment: Alignment,
+    /// Preferred horizontal centres as percentages of each screen. Kept when switching modes.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub positions: BTreeMap<Island, u8>,
     pub order: Vec<Island>,
     pub all_screens: bool,
     /// Only with a bar on every screen.
@@ -209,6 +214,15 @@ pub struct Bar {
 }
 
 impl Bar {
+    /// Start with the islands spread from left to right in their usual order.
+    pub fn position(&self, island: Island) -> u8 {
+        self.positions.get(&island).copied().unwrap_or_else(|| {
+            let at = self.order.iter().position(|i| *i == island).unwrap_or(0);
+            let last = self.order.len().saturating_sub(1).max(1);
+            ((100 * at + last / 2) / last) as u8
+        })
+    }
+
     pub fn toggle_tray_pin(&mut self, key: &str) {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
@@ -340,6 +354,8 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
+            alignment: Alignment::Bar,
+            positions: BTreeMap::new(),
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
@@ -456,6 +472,9 @@ impl Config {
             }
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        for position in self.bar.positions.values_mut() {
+            *position = (*position).min(100);
+        }
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
@@ -488,6 +507,23 @@ mod tests {
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert!(saved.bar.middle_click_closes);
         assert!(!saved.bar.magnify);
+    }
+
+    #[test]
+    fn island_positions_survive_switching_modes_and_hiding_a_widget() {
+        use Island::*;
+        let mut c = Config::parse("[bar]\norder = ['pill', 'apps', 'status']");
+        assert_eq!(c.bar.alignment, Alignment::Bar);
+        assert_eq!([Pill, Apps, Status].map(|i| c.bar.position(i)), [0, 50, 100]);
+        c.bar.alignment = Alignment::Custom;
+        c.bar.positions.extend([(Pill, 74), (Apps, 33), (Cpu, 123)]);
+        let mut saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.bar.alignment, Alignment::Custom);
+        saved.bar.alignment = Alignment::Apps;
+        saved.bar.order.push(Cpu);
+        let saved = Config::parse(&toml::to_string_pretty(&saved).unwrap());
+        assert_eq!([Pill, Apps, Cpu].map(|i| saved.bar.position(i)), [74, 33, 100]);
+        assert_eq!(saved.bar.order, [Pill, Apps, Status, Cpu]);
     }
 
     #[test]
